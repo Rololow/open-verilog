@@ -85,7 +85,7 @@ impl Parser {
                 };
                 self.define_fns(std::slice::from_ref(&item), at)?;
                 out.fns.push(item);
-            } else if self.at("struct") {
+            } else if self.at("struct") || self.at("union") {
                 out.structs.push(self.parse_struct_def()?);
             } else if self.at("export") {
                 // a memory layout shared with software: laid out as memory is
@@ -398,7 +398,11 @@ impl Parser {
     /// no name (it is empty here) and the caller reads the name after it.
     pub(super) fn parse_struct_def(&mut self) -> Result<StructDef> {
         let pos = (self.tok().line, self.tok().col);
-        self.expect("struct")?;
+        // `struct` or `union`: the same body, laid out differently
+        let union = self.accept("union");
+        if !union {
+            self.expect("struct")?;
+        }
         self.accept("packed");
         let name = if self.at("{") { String::new() } else { self.ident()? };
         let params = if self.accept("<") { self.comma_list(">", |p| p.parse_param(super::GENERIC_PREC))? } else { Vec::new() };
@@ -424,7 +428,7 @@ impl Parser {
                 fields.push((dtype, field));
             }
         }
-        Ok(StructDef { name, params, fields, methods, pos, export: false, desc, field_desc, origin: self.file.clone() })
+        Ok(StructDef { name, params, fields, methods, pos, export: false, union, desc, field_desc, origin: self.file.clone() })
     }
 
     /// The enum of a typedef (`enum [type] { members } Name;`, at the `enum` keyword).
@@ -449,7 +453,7 @@ impl Parser {
         if self.at("enum") {
             let def = self.parse_typedef_enum()?;
             out.enums.push(def);
-        } else if self.at("struct") {
+        } else if self.at("struct") || self.at("union") {
             let mut def = self.parse_struct_def()?;
             def.name = self.ident()?;
             self.expect(";")?;

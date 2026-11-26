@@ -7,6 +7,14 @@ use crate::lexer::Kind;
 
 impl Parser {
     pub(super) fn parse_stmt(&mut self) -> Result<Stmt> {
+        // an empty statement (`default: begin ; end`) does nothing
+        if self.accept(";") {
+            return Ok(Stmt::Block(Vec::new()));
+        }
+        // a label of an assertion (`check_width : assert (...) else $fatal(...);`): the label goes with it
+        if self.tok().kind == Kind::Ident && self.peek(1).text == ":" && matches!(self.peek(2).text.as_str(), "assert" | "assume" | "cover") {
+            self.i += 2;
+        }
         if self.at_block() && !self.is_concat_lvalue() {
             let closer = self.block_open()?;
             let mut stmts = Vec::new();
@@ -29,8 +37,8 @@ impl Parser {
                 let els = if self.accept("else") { Some(Box::new(self.parse_stmt()?)) } else { None };
                 Ok(Stmt::If { cond, then, els })
             }
-            "for" => {
-                let header = self.parse_for_header()?;
+            "for" | "foreach" => {
+                let header = if self.at("foreach") { self.parse_foreach_header()? } else { self.parse_for_header()? };
                 let pre = std::mem::take(&mut self.unpack);
                 self.loops += 1;
                 let body = self.parse_stmt();
@@ -210,6 +218,21 @@ impl Parser {
         out
     }
 
+    /// `foreach (arr[i]) body`: the loop over the elements of `arr`, as `for (i = 0; i < arr.list().len(); i++)`.
+    pub(super) fn parse_foreach_header(&mut self) -> Result<ForHeader> {
+        let pos = (self.tok().line, self.tok().col);
+        self.expect("foreach")?;
+        self.expect("(")?;
+        let arr = self.ident()?;
+        self.expect("[")?;
+        let var = self.ident()?;
+        self.expect("]")?;
+        self.expect(")")?;
+        let list = Expr::Call(Box::new(Expr::Member(Box::new(Expr::Ident(arr, pos)), "list".into(), pos)), Vec::new());
+        let len = Expr::Call(Box::new(Expr::Member(Box::new(list), "len".into(), pos)), Vec::new());
+        Ok(ForHeader { var, lo: Expr::Num("0".into()), bound: Some(len), cmp: "<".into(), step: None, pos })
+    }
+
     pub(super) fn parse_for_header(&mut self) -> Result<ForHeader> {
         let pos = (self.tok().line, self.tok().col);
         self.expect("for")?;
@@ -236,6 +259,10 @@ impl Parser {
         }
         if matches!(self.tok().text.as_str(), "int" | "integer" | "genvar" | "logic" | "bit" | "byte") {
             self.i += 1;
+            // `int unsigned i`: the signedness of the loop variable changes nothing here
+            if matches!(self.tok().text.as_str(), "unsigned" | "signed") {
+                self.i += 1;
+            }
         }
         let var = self.ident()?;
         self.expect("=")?;

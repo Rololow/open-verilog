@@ -339,6 +339,8 @@ pub struct StructDef {
     pub pos: Pos,
     /// `export struct`: a memory layout shared with software, laid out as memory is (first field lowest).
     pub export: bool,
+    /// `typedef union packed`: every member is at the same bits (the width of the widest), not one after the other.
+    pub union: bool,
     pub desc: String,
     /// The description of each field (`logic [31:0] src "source address";`).
     pub field_desc: std::collections::BTreeMap<String, String>,

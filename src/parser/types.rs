@@ -26,13 +26,17 @@ impl Parser {
     /// `[Name<args>] [signed] [msb:lsb]...`. Without a type name the type is `logic`; `optional` allows no type at all.
     pub(super) fn parse_dtype(&mut self, optional: bool) -> Result<DType> {
         let mut dt = DType::default();
+        // a name after `Pkg::` is a type even alone (`parameter type T = pkg::name,`): packages are flattened
+        let mut qualified = false;
         if self.tok().kind == Kind::Ident && self.peek(1).text == "::" {
             self.i += 2; // Pkg::type: packages are flattened
+            qualified = true;
         }
         let t = self.tok().clone();
         let named = t.kind == Kind::Ident
             && t.text != "signed"
-            && (BASE_TYPES.contains(&t.text.as_str())
+            && (qualified
+                || BASE_TYPES.contains(&t.text.as_str())
                 || self.peek(1).kind == Kind::Ident
                 || self.peek(1).kind == Kind::Eof // a bare module name on the command line: `--top Top`
                 || self.peek(1).text == "<"

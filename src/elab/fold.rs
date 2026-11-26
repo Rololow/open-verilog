@@ -9,9 +9,33 @@ use crate::ast::{Arg, Decl, DType, Declarator, Expr, ForHeader, Item, ItemKind, 
 /// not folded.
 /// The value of a constant declaration's initialiser: as `int_of`, and a sized literal (`4'd3`) too, since a typed
 /// localparam is a constant of its value.
+/// The value of an operand that is already folded: a literal (sized or not), an enum member, or an integer. Unlike
+/// `const_of` it does not fold again, so a deep expression is folded once per level, not once per path.
+fn folded_value(e: &Expr, env: &Env) -> Option<i64> {
+    match e {
+        Expr::Num(text) => crate::lexer::number_value(text),
+        Expr::Ident(name, _) => env.enum_member_value(name),
+        other => int_of(other),
+    }
+}
+
 pub fn const_of(e: &Expr, env: &Env) -> Option<i64> {
-    match fold_expr(e, env) {
+    // an enum member is the value it has, wherever it is in the expression (`localparam N = Debug + 1;`)
+    let members = crate::pipeline::rewrite::map_expr(&fold_expr(e, env), &mut |x| {
+        Ok(match x {
+            Expr::Ident(name, _) => env.enum_member_value(name).map(|v| Expr::Num(v.to_string())),
+            _ => None,
+        })
+    })
+    .unwrap_or_else(|_| e.clone());
+    match fold_expr(&members, env) {
         Expr::Num(text) => crate::lexer::number_value(&text),
+        // a sized constant (`32'(8)`): its value, cut to its width
+        Expr::Cast(width, value) => {
+            let w = int_of(&width)?;
+            let v = const_of(&value, env)?;
+            (0..63).contains(&w).then(|| if w == 0 { 0 } else { v & ((1i64 << w) - 1) })
+        }
         other => int_of(&other),
     }
 }
@@ -110,6 +134,7 @@ fn part_of_expression(base: &Expr, start: Expr, count: i64, env: &Env) -> Expr {
 pub fn fold_expr(e: &Expr, env: &Env) -> Expr {
     match e {
         Expr::Num(_) | Expr::OpRef(_) | Expr::Type(_) => e.clone(),
+        Expr::Stream(op, n, a) => Expr::Stream(op.clone(), n.as_ref().map(|n| Box::new(fold_expr(n, env))), Box::new(fold_expr(a, env))),
         Expr::Ident(name, pos) => match env.int(name) {
             Some(v) => num(v),
             None if env.signal(name).is_none() && env.global_expr(name).is_some() => env.global_expr(name).unwrap_or_else(|| e.clone()),
@@ -164,14 +189,16 @@ pub fn fold_expr(e: &Expr, env: &Env) -> Expr {
             if let (Expr::List(a), "++", Expr::List(b)) = (&l, op.as_str(), &r) {
                 return Expr::List(a.iter().chain(b).cloned().collect());
             }
-            match int_of(&l).zip(int_of(&r)).and_then(|(a, b)| binary(op, a, b)) {
+            // a sized literal is a value in an operation too (`n > 32'd1`)
+            match folded_value(&l, env).zip(folded_value(&r, env)).and_then(|(a, b)| binary(op, a, b)) {
                 Some(v) => num(v),
                 None => Expr::Binary(op.clone(), boxed(l), boxed(r), *pos),
             }
         }
         Expr::Ternary(c, a, b) => {
             let c = fold_expr(c, env);
-            match int_of(&c) {
+            // a sized literal is a value too (`1'b0 ? x : y`)
+            match folded_value(&c, env) {
                 Some(v) => fold_expr(if v != 0 { a } else { b }, env),
                 None => Expr::Ternary(boxed(c), boxed(fold_expr(a, env)), boxed(fold_expr(b, env))),
             }
@@ -560,7 +587,7 @@ pub fn fold_expr(e: &Expr, env: &Env) -> Expr {
                     }
                 }
             }
-            let values: Option<Vec<i64>> = args.iter().map(int_of).collect();
+            let values: Option<Vec<i64>> = args.iter().map(|a| const_of(a, env)).collect();
             if let (Expr::Ident(name, _), Some(values)) = (&**func, values) {
                 if let Some(v) = builtin(name, &values) {
                     return num(v);
@@ -594,6 +621,15 @@ pub fn fold_expr(e: &Expr, env: &Env) -> Expr {
                 .collect(),
         ),
         Expr::Repl(count, parts) => Expr::Repl(boxed(fold_expr(count, env)), parts.iter().map(|p| fold_expr(p, env)).collect()),
+        // `T'(v)` with a type parameter or a typedef `T`: its width, the cast of an integral type (`idx_t'(x)`)
+        Expr::Cast(width, arg) if matches!(&**width, Expr::Ident(n, _) if env.signal(n).is_none() && env.int(n).is_none() && env.ty(n).is_some()) => {
+            let Expr::Ident(name, _) = &**width else { unreachable!("matched above") };
+            let dt = env.ty(name).cloned().unwrap_or_default();
+            match crate::elab::width::dtype_width(&fold_dtype(&dt, env)) {
+                Some(w) => Expr::Cast(boxed(num(i64::from(w))), boxed(fold_expr(arg, env))),
+                None => Expr::Cast(boxed(fold_expr(width, env)), boxed(fold_expr(arg, env))),
+            }
+        }
         Expr::Cast(width, arg) => Expr::Cast(boxed(fold_expr(width, env)), boxed(fold_expr(arg, env))),
         Expr::Lambda(params, body) => Expr::Lambda(params.clone(), boxed(fold_expr(body, env))),
         Expr::List(items) => Expr::List(items.iter().map(|i| fold_expr(i, env)).collect()),
@@ -645,8 +681,8 @@ fn in_set_lowered(x: &Expr, set: &[crate::ast::SetItem], env: &Env) -> Expr {
             Some(hi) => {
                 let hi = fold_expr(hi, env);
                 let above = Expr::Binary(">=".into(), boxed(x.clone()), boxed(lo), (0, 0));
-                // `lo..hi` excludes `hi`, as in the spec (and as in `for i in lo..hi`)
-                let below = Expr::Binary("<".into(), boxed(x.clone()), boxed(hi), (0, 0));
+                // `lo..hi` excludes `hi`, as in the spec (and as in `for i in lo..hi`); `[lo:hi]` includes it
+                let below = Expr::Binary(if s.inclusive { "<=" } else { "<" }.into(), boxed(x.clone()), boxed(hi), (0, 0));
                 Expr::Binary("&&".into(), boxed(above), boxed(below), (0, 0))
             }
         }
@@ -1004,9 +1040,15 @@ fn inline(name: &str, def: &FnDef, args: &[Expr], env: &Env) -> Expr {
         // a SystemVerilog body kept for its calls runs now, with the arguments bound and the caller's constants
         Some(sv) => {
             let mut vars: Vec<(String, Expr)> = sv.params.iter().cloned().zip(args.iter().cloned()).collect();
-            match crate::parser::fnbody::sv_build(&sv.stmts, &sv.result, &mut vars, env) {
+            match crate::parser::fnbody::sv_build(&sv.stmts, &sv.result, &mut vars, env, &sv.ret) {
                 Ok(value) => fold_expr(&value, &env.without_fn(name)),
-                Err(_) => return Expr::Call(Box::new(Expr::Ident(name.to_string(), (0, 0))), args.to_vec()),
+                Err(why) => {
+                    // kept as a call, the module names it as not unrolled; `OVC_TRACE_ELAB` says why it did not run
+                    if std::env::var_os("OVC_TRACE_ELAB").is_some() {
+                        eprintln!("[elab] function '{name}' not unrolled here: {why}");
+                    }
+                    return Expr::Call(Box::new(Expr::Ident(name.to_string(), (0, 0))), args.to_vec());
+                }
             }
         }
     };
@@ -1094,7 +1136,25 @@ pub fn struct_key(dt: &DType, env: &Env) -> Option<String> {
         if let Some(bound) = env.ty(&dt.name).filter(|t| env.struct_info(&t.name).is_some()) {
             return Some(bound.name.clone());
         }
-        return env.struct_info(&dt.name).map(|_| dt.name.clone());
+        if env.struct_info(&dt.name).is_some() {
+            return Some(dt.name.clone());
+        }
+        // a struct whose width was not known where the design is elaborated (a field of a parameter): built here
+        let def = env.struct_def(&dt.name)?;
+        // a struct that is being built is not built again: a field that names it is not a width this can know
+        thread_local! { static BUILDING: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) }; }
+        if BUILDING.with(|b| b.borrow().contains(&dt.name)) {
+            return None;
+        }
+        BUILDING.with(|b| b.borrow_mut().push(dt.name.clone()));
+        let built = super::try_build_struct(&def, env, "", &dt.name);
+        BUILDING.with(|b| b.borrow_mut().pop());
+        let info = match built.ok()? {
+            super::BuiltStruct::Done(info) => info,
+            super::BuiltStruct::UnknownWidth(_) => return None,
+        };
+        env.insert_struct_instance(&dt.name, info);
+        return Some(dt.name.clone());
     }
     let def = env.struct_def(&dt.name)?;
     let mut values = Vec::new();
@@ -1553,7 +1613,8 @@ const MAX_ITERATIONS: usize = 1_000_000;
 /// The values of a range or list loop (`for i in lo..hi`, `for i in [a, b]`, `for (i = lo; i < hi; i += k)`),
 /// or `None` when the bounds are not constant.
 pub fn loop_values(h: &ForHeader, env: &Env) -> Option<Vec<i64>> {
-    let constant = |e: &Expr| int_of(&fold_expr(e, env));
+    // a bound may be a sized constant (`32'(8)`, a field of a parameter struct)
+    let constant = |e: &Expr| const_of(e, env);
     // the range or list may be an expression (`(1..N).reverse()`): it is folded first
     let lo_expr = fold_expr(&h.lo, env);
     let (lo, hi, cmp) = match (&h.bound, &lo_expr) {

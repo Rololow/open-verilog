@@ -19,6 +19,9 @@ pub enum Expr {
     Concat(Vec<Expr>),
     /// `{n{a, b}}`
     Repl(Box<Expr>, Vec<Expr>),
+    /// `{<<N{a}}` / `{>>N{a}}`: the stream of `a` in slices of `N` bits, reversed (`<<`) or not (`>>`); the slice size is
+    /// absent for `{<<{a}}`, which is one bit per slice.
+    Stream(String, Option<Box<Expr>>, Box<Expr>),
     /// `width'(value)`
     Cast(Box<Expr>, Box<Expr>),
     /// `reduce(+)`: an operator used as a function argument.
@@ -46,6 +49,8 @@ pub enum Expr {
 pub struct SetItem {
     pub lo: Expr,
     pub hi: Option<Expr>,
+    /// `[lo:hi]` includes `hi`; `lo..hi` does not.
+    pub inclusive: bool,
 }
 
 /// A generic argument: a type (`logic [7:0]`) or a compile-time expression.

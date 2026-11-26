@@ -25,18 +25,37 @@ fn subst(e: &Expr, env: &[(String, Expr)]) -> Expr {
     map_expr(e, &mut |x| {
         Ok(match x {
             // a field of a struct local (`cfg.XLEN`), assigned earlier in the body
-            Expr::Member(base, field, _) => match &**base {
-                Expr::Ident(v, _) => {
-                    let name = format!("{v}.{field}");
-                    env.iter().rev().find(|(n, _)| *n == name).map(|(_, value)| value.clone())
-                }
-                _ => None,
-            },
+            Expr::Member(..) => sv_path(x).and_then(|path| sv_lookup(&path, env)),
             Expr::Ident(n, _) => env.iter().rev().find(|(v, _)| v == n).map(|(_, value)| value.clone()),
             _ => None,
         })
     })
     .unwrap_or_else(|_| e.clone())
+}
+
+/// The dotted name of a field path (`ret.csr_decode.priv_lvl`), if it is one.
+fn sv_path(e: &Expr) -> Option<String> {
+    match e {
+        Expr::Ident(v, _) => Some(v.clone()),
+        Expr::Member(base, field, _) => Some(format!("{}.{field}", sv_path(base)?)),
+        _ => None,
+    }
+}
+
+/// The value of a field path: the value of the longest assigned prefix, and the fields of the rest taken from it.
+fn sv_lookup(path: &str, env: &[(String, Expr)]) -> Option<Expr> {
+    let mut at = path.len();
+    loop {
+        let prefix = &path[..at];
+        if let Some((_, value)) = env.iter().rev().find(|(n, _)| n == prefix) {
+            let mut value = value.clone();
+            for field in path[at..].split('.').filter(|f| !f.is_empty()) {
+                value = Expr::Member(Box::new(value), field.to_string(), (0, 0));
+            }
+            return Some(value);
+        }
+        at = path[..at].rfind('.')?;
+    }
 }
 
 /// Lowers statements to the value they return. `env` is the bindings in scope.
@@ -259,6 +278,8 @@ pub enum SvStmt {
     PartAssign { name: String, msb: Expr, lsb: Expr, value: Expr },
     /// The width of a local, from its declaration (read by `PartAssign`).
     Width(String, Expr),
+    /// The width of an argument (its declared packed dimensions): the bits are bound at the call, not assigned.
+    Extent(String, Expr),
 }
 
 /// The globals that a function body folds with when it is read at its definition: none.
@@ -268,17 +289,60 @@ pub(crate) fn no_globals() -> Env {
 
 /// Runs a function body on its environment (the parameters bound, at a call), checks that every bit of its locals is
 /// assigned, and reads its result.
-pub(crate) fn sv_build(stmts: &[SvStmt], name: &str, env: &mut Vec<(String, Expr)>, g: &Env) -> std::result::Result<Expr, String> {
+pub(crate) fn sv_build(stmts: &[SvStmt], name: &str, env: &mut Vec<(String, Expr)>, g: &Env, ret: &DType) -> std::result::Result<Expr, String> {
     sv_run(stmts, env, g)?;
-    if let Some((n, _)) = env.iter().find(|(n, v)| n.ends_with("#unset") && sv_const(v, g) != Some(0)) {
+    if let Some((n, _)) = env.iter().find(|(n, v)| n.ends_with("#unset") && sv_mask_of(v, g) != Some(0)) {
         let local = n.trim_end_matches("#unset");
         return Err(format!("some bits of '{local}' are never assigned in the function"));
     }
-    sv_result(env, name)
+    sv_result(env, name, g, ret)
 }
 
 /// The value of a function: its result, or the fields of a struct result (a pattern of its fields).
-fn sv_result(env: &[(String, Expr)], name: &str) -> std::result::Result<Expr, String> {
+/// The struct value of `prefix` (a local or the result) of the struct `key`: each field is the value assigned to it, the
+/// fields of a nested assignment, or the field of the base value. A field with none of these is left out.
+fn sv_struct_value(env: &[(String, Expr)], prefix: &str, key: &str, base: Option<Expr>, g: &Env) -> Option<Expr> {
+    let info = g.struct_info(key)?;
+    let mut entries = Vec::new();
+    for (field, _, _) in &info.fields {
+        let path = format!("{prefix}.{field}");
+        let base_field = base.as_ref().map(|b| Expr::Member(Box::new(b.clone()), field.clone(), (0, 0)));
+        if let Some((_, value)) = env.iter().rev().find(|(n, _)| *n == path) {
+            entries.push(Expr::Keyed(field.clone(), Box::new(value.clone())));
+        } else if let (Some(sub), true) = (info.field_types.get(field), env.iter().any(|(n, _)| n.starts_with(&format!("{path}.")))) {
+            if let Some(nested) = sv_struct_value(env, &path, sub, base_field.clone(), g) {
+                entries.push(Expr::Keyed(field.clone(), Box::new(nested)));
+            }
+        } else if let Some(value) = base_field {
+            entries.push(Expr::Keyed(field.clone(), Box::new(value)));
+        }
+    }
+    (!entries.is_empty()).then_some(Expr::Pattern(entries))
+}
+
+/// Whether a name has fields assigned in the body (`ret.decode.lvl`).
+fn has_fields(env: &[(String, Expr)], name: &str) -> bool {
+    let prefix = format!("{name}.");
+    env.iter().any(|(n, _)| n.starts_with(&prefix))
+}
+
+fn sv_result(env: &[(String, Expr)], name: &str, g: &Env, ret: &DType) -> std::result::Result<Expr, String> {
+    // the struct that is returned: the function's result, or the struct local it was given (`return ret;`)
+    let source = match sv_get(env, name) {
+        Some(Expr::Ident(local, _)) if has_fields(env, local) => local.clone(),
+        _ => name.to_string(),
+    };
+    // a struct result assigned field by field (or by a nested field): its fields, the rest from the value it was given
+    if let Some(key) = crate::elab::fold::struct_key(ret, g) {
+        let whole = sv_get(env, &source).map(|v| subst(v, env));
+        if let Some(value) = sv_struct_value(env, &source, &key, whole, g) {
+            return Ok(value);
+        }
+    }
+    // a nested field (`ret.a.b`) needs the struct it belongs to, known at the call: the body waits for it
+    if has_fields(env, &source) && env.iter().any(|(n, _)| n.strip_prefix(&format!("{source}.")).is_some_and(|rest| rest.contains('.'))) {
+        return Err(format!("the nested fields of '{source}' are not constant here: its struct is known at the call"));
+    }
     let mut body = match sv_get(env, name) {
         Some(e) => e.clone(),
         None => return Err("a function must assign its result on every path".into()),
@@ -319,7 +383,7 @@ fn sv_assigns(stmts: &[SvStmt]) -> bool {
         SvStmt::Assign(..) | SvStmt::PartAssign { .. } => true,
         SvStmt::If(_, a, b) => sv_assigns(a) || sv_assigns(b),
         SvStmt::For { body, .. } => sv_assigns(body),
-        SvStmt::Width(..) => false,
+        SvStmt::Width(..) | SvStmt::Extent(..) => false,
     })
 }
 
@@ -352,14 +416,39 @@ fn sv_remove(env: &mut Vec<(String, Expr)>, name: &str) {
     env.retain(|(n, _)| n != name);
 }
 
-/// The bits not yet assigned of a local, as a mask (bit 0 is the least significant bit of the local).
-fn sv_unset(env: &[(String, Expr)], name: &str, g: &Env) -> i64 {
-    sv_get(env, &format!("{name}#unset")).and_then(|v| sv_const(v, g)).unwrap_or(0)
+/// The width of a packed type: the product of its `[msb:lsb]` dimensions (`None` for a type with none).
+fn packed_bits(packed: &[(Expr, Expr)]) -> Option<Expr> {
+    packed.iter().fold(None, |acc: Option<Expr>, (msb, lsb)| {
+        let dim = Expr::Binary("+".into(), Box::new(Expr::Binary("-".into(), Box::new(msb.clone()), Box::new(lsb.clone()), (0, 0))), Box::new(sv_num(1)), (0, 0));
+        Some(match acc {
+            None => dim,
+            Some(a) => Expr::Binary("*".into(), Box::new(a), Box::new(dim), (0, 0)),
+        })
+    })
 }
 
-/// The mask of the bits lo..=hi (at most 63 bits wide).
-fn sv_mask(hi: i64, lo: i64) -> i64 {
-    ((((1u64 << (hi - lo + 1)) - 1) << lo) & i64::MAX as u64) as i64
+/// The bits not yet assigned of a local, as a mask (bit 0 is the least significant bit of the local).
+fn sv_unset(env: &[(String, Expr)], name: &str, g: &Env) -> u64 {
+    sv_get(env, &format!("{name}#unset")).and_then(|v| sv_mask_of(v, g)).unwrap_or(0)
+}
+
+/// A mask as read back from the environment. A mask holds up to 64 bits, so it is unsigned: its top bit may be set.
+fn sv_mask_of(e: &Expr, g: &Env) -> Option<u64> {
+    match crate::elab::fold::fold_expr(e, g) {
+        Expr::Num(text) => text.parse::<u64>().ok().or_else(|| crate::lexer::number_value(&text).map(|v| v as u64)),
+        other => crate::elab::fold::int_of(&other).map(|v| v as u64),
+    }
+}
+
+fn sv_mask_num(mask: u64) -> Expr {
+    Expr::Num(mask.to_string())
+}
+
+/// The mask of the bits lo..=hi (at most 64 bits wide).
+fn sv_mask(hi: i64, lo: i64) -> u64 {
+    let width = hi - lo + 1;
+    let ones = if width >= 64 { u64::MAX } else { (1u64 << width) - 1 };
+    ones << lo
 }
 
 /// The segments of a local assigned in part, from its most significant bit down: (width, value).
@@ -417,6 +506,9 @@ fn sv_piece(e: &Expr, lo: i64, hi: i64, g: &Env) -> std::result::Result<Expr, St
         return Ok(sv_num(0));
     }
     match e {
+        // an unsized fill (`'0`, `'1`) is as wide as the part it is cut to
+        Expr::Num(t) if t == "'0" => Ok(sv_num(0)),
+        Expr::Num(t) if t == "'1" => Ok(Expr::Cast(Box::new(sv_num(hi - lo + 1)), Box::new(Expr::Num("'1".into())))),
         Expr::Ident(..) => Ok(Expr::Slice(Box::new(e.clone()), Box::new(sv_num(hi)), Box::new(sv_num(lo)), ":".into())),
         Expr::Slice(base, _, l, op) if op == ":" => {
             let l0 = sv_const(l, g).ok_or("a part of a value is sliced at a bit that is not a constant")?;
@@ -438,34 +530,97 @@ fn sv_piece(e: &Expr, lo: i64, hi: i64, g: &Env) -> std::result::Result<Expr, St
 ///
 /// A local declared without a value has no bits assigned (`#unset` is its mask of unassigned bits); a part assignment
 /// clears its bits and rebuilds the value from segments, so a bit is never read before it is assigned on the path.
+/// One bit of a local at an index known only at the call (`out[in] = 1'b1`, a decoder): the local becomes its whole value
+/// with that bit replaced, `(whole & ~(1 << i)) | (v << i)`. That needs every bit of the local assigned already, since
+/// the index is not known to say which are. Returns false when the index is constant, which the caller handles.
+fn sv_dynamic_bit(name: &str, msb: &Expr, lsb: &Expr, value: &Expr, env: &mut Vec<(String, Expr)>, g: &Env) -> std::result::Result<bool, String> {
+    let (msb, lsb) = (subst(msb, env), subst(lsb, env));
+    if sv_const(&msb, g).is_some() && sv_const(&lsb, g).is_some() {
+        return Ok(false);
+    }
+    // the width of the part: one bit (`x[i]`), or the constant of `x[start +: W]`, whose msb is `start + (W - 1)`
+    let part = if msb == lsb {
+        1
+    } else {
+        let Expr::Binary(op, start, rest, _) = &msb else {
+            return Err(format!("the bits of '{name}' are not constant"));
+        };
+        let Expr::Binary(op2, w_minus_1, one, _) = &**rest else {
+            return Err(format!("the bits of '{name}' are not constant"));
+        };
+        if op != "+" || **start != lsb || op2 != "-" || sv_const(one, g) != Some(1) {
+            return Err(format!("the bits of '{name}' are not constant"));
+        }
+        sv_const(w_minus_1, g).map(|w| w + 1).ok_or_else(|| format!("the width of a part of '{name}' is not constant"))?
+    };
+    if !(1..=63).contains(&part) {
+        return Err(format!("a part of '{name}' of {part} bits is assigned at an index that is not constant: not supported yet"));
+    }
+    if sv_unset(env, name, g) != 0 {
+        return Err(format!("'{name}' has bits not assigned yet, and one of them is assigned at an index that is not constant"));
+    }
+    let declared = sv_get(env, &format!("{name}#width"))
+        .cloned()
+        .ok_or_else(|| format!("'{name}' is assigned in part but it is not a local of the function"))?;
+    let width = sv_const(&declared, g).ok_or_else(|| format!("the width of '{name}' is not constant"))?;
+    if width > 64 {
+        return Err(format!("a part of '{name}' is assigned, and it is wider than 64 bits: not supported yet"));
+    }
+    // `(whole & ~(ones << start)) | ((value & ones) << start)`: the part is replaced wherever `start` is
+    let whole = sv_get(env, name).cloned().unwrap_or_else(|| sv_num(0));
+    let ones = Expr::Cast(Box::new(sv_num(width)), Box::new(sv_num((1i64 << part) - 1)));
+    let placed = Expr::Binary("<<".into(), Box::new(ones.clone()), Box::new(lsb.clone()), (0, 0));
+    let mask = Expr::Unary("~".into(), Box::new(placed));
+    let bits = Expr::Binary("&".into(), Box::new(Expr::Cast(Box::new(sv_num(width)), Box::new(subst(value, env)))), Box::new(ones), (0, 0));
+    let shifted = Expr::Binary("<<".into(), Box::new(bits), Box::new(lsb), (0, 0));
+    let kept = Expr::Binary("&".into(), Box::new(whole), Box::new(mask), (0, 0));
+    let new = Expr::Binary("|".into(), Box::new(kept), Box::new(shifted), (0, 0));
+    sv_put(env, name, new);
+    sv_remove(env, &format!("{name}#bits"));
+    Ok(true)
+}
+
 pub(crate) fn sv_run(stmts: &[SvStmt], env: &mut Vec<(String, Expr)>, g: &Env) -> std::result::Result<(), String> {
     for s in stmts {
         match s {
+            SvStmt::Extent(name, w) => {
+                let value = subst(w, env);
+                sv_put(env, &format!("{name}#width"), value);
+            }
             SvStmt::Width(name, w) => {
                 let value = subst(w, env);
-                if let Some(n) = sv_const(&value, g).filter(|n| (1..=63).contains(n)) {
-                    sv_put(env, &format!("{name}#unset"), sv_num(sv_mask(n - 1, 0)));
+                if let Some(n) = sv_const(&value, g).filter(|n| (1..=64).contains(n)) {
+                    sv_put(env, &format!("{name}#unset"), sv_mask_num(sv_mask(n - 1, 0)));
                 }
                 sv_put(env, &format!("{name}#width"), value);
             }
             SvStmt::Assign(name, e) => {
-                let value = subst(e, env);
+                // a struct local with fields assigned keeps its name: the value is rebuilt from its fields at the result
+                let value = match e {
+                    Expr::Ident(local, _) if has_fields(env, local) => e.clone(),
+                    _ => subst(e, env),
+                };
                 sv_put(env, name, value);
                 sv_remove(env, &format!("{name}#unset"));
                 sv_remove(env, &format!("{name}#bits"));
             }
             SvStmt::PartAssign { name, msb, lsb, value } => {
-                let width = sv_get(env, &format!("{name}#width"))
-                    .and_then(|v| sv_const(v, g))
+                if sv_dynamic_bit(name, msb, lsb, value, env, g)? {
+                    continue;
+                }
+                let declared = sv_get(env, &format!("{name}#width"))
+                    .cloned()
                     .ok_or_else(|| format!("'{name}' is assigned in part but it is not a local of the function"))?;
-                if width > 63 {
-                    return Err(format!("a part of '{name}' is assigned, and it is wider than 63 bits: not supported yet"));
+                // a width of the caller's constants (a field of a parameter struct) is known at the call only
+                let width = sv_const(&declared, g).ok_or_else(|| format!("the width of '{name}' is not constant"))?;
+                if width > 64 {
+                    return Err(format!("a part of '{name}' is assigned, and it is wider than 64 bits: not supported yet"));
                 }
                 let msb = sv_const(&subst(msb, env), g).ok_or_else(|| format!("the bits of '{name}' are not constant"))?;
                 let lsb = sv_const(&subst(lsb, env), g).ok_or_else(|| format!("the bits of '{name}' are not constant"))?;
                 let (hi, lo) = (msb.max(lsb), msb.min(lsb));
                 if lo < 0 || hi >= width {
-                    return Err(format!("the bits of '{name}' are out of its width"));
+                    return Err(format!("the bits {hi}:{lo} of '{name}' are out of its width {width}"));
                 }
                 let value = subst(value, env);
                 let whole = sv_get(env, name).cloned().unwrap_or_else(|| sv_num(0));
@@ -482,7 +637,7 @@ pub(crate) fn sv_run(stmts: &[SvStmt], env: &mut Vec<(String, Expr)>, g: &Env) -
                 sv_put(env, &format!("{name}#bits"), composite.clone());
                 sv_put(env, name, composite);
                 let unset = sv_unset(env, name, g) & !sv_mask(hi, lo);
-                sv_put(env, &format!("{name}#unset"), sv_num(unset));
+                sv_put(env, &format!("{name}#unset"), sv_mask_num(unset));
             }
             SvStmt::If(cond, then, els) => {
                 let cond = subst(cond, env);
@@ -492,6 +647,13 @@ pub(crate) fn sv_run(stmts: &[SvStmt], env: &mut Vec<(String, Expr)>, g: &Env) -
                 sv_run(els, &mut env_else, g)?;
                 let mut names: Vec<String> = Vec::new();
                 for (n, _) in env_then.iter().chain(env_else.iter()) {
+                    if !names.contains(n) {
+                        names.push(n.clone());
+                    }
+                }
+                // a local the branches both assign completely loses its mask in both: the mask of before the `if` must
+                // be merged too, or it still says the bits are unassigned
+                for (n, _) in env.iter().filter(|(n, _)| n.ends_with("#unset")) {
                     if !names.contains(n) {
                         names.push(n.clone());
                     }
@@ -506,7 +668,7 @@ pub(crate) fn sv_run(stmts: &[SvStmt], env: &mut Vec<(String, Expr)>, g: &Env) -
                         // a bit is assigned after the if only if both branches assign it
                         let base = n.trim_end_matches("#unset");
                         let (a, b) = (sv_unset(&env_then, base, g), sv_unset(&env_else, base, g));
-                        sv_put(env, &n, sv_num(a | b));
+                        sv_put(env, &n, sv_mask_num(a | b));
                         continue;
                     }
                     match (sv_get(&env_then, &n), sv_get(&env_else, &n)) {
@@ -517,6 +679,16 @@ pub(crate) fn sv_run(stmts: &[SvStmt], env: &mut Vec<(String, Expr)>, g: &Env) -
                         (Some(a), Some(b)) => {
                             let value = Expr::Ternary(Box::new(cond.clone()), Box::new(a.clone()), Box::new(b.clone()));
                             sv_put(env, &n, value);
+                        }
+                        // assigned in one branch only (a field of a struct, say): the other branch has the value from before
+                        (Some(_), None) | (None, Some(_)) => {
+                            let before = sv_lookup(&n, env);
+                            let then_val = sv_get(&env_then, &n).cloned().or_else(|| before.clone());
+                            let else_val = sv_get(&env_else, &n).cloned().or(before);
+                            if let (Some(t), Some(e)) = (then_val, else_val) {
+                                let value = Expr::Ternary(Box::new(cond.clone()), Box::new(t), Box::new(e));
+                                sv_put(env, &n, value);
+                            }
                         }
                         _ => {}
                     }
@@ -599,10 +771,18 @@ impl Parser {
             typed
         };
         let (ptypes, params): (Vec<DType>, Vec<String>) = typed.into_iter().unzip();
-        let mut stmts = Vec::new();
+        // a packed argument has its width: `foreach (arg[k])` runs over it
+        let mut stmts: Vec<SvStmt> = ptypes
+            .iter()
+            .zip(&params)
+            .filter_map(|(ty, name)| packed_bits(&ty.packed).map(|w| SvStmt::Extent(name.clone(), w)))
+            .collect();
         while !self.at("endfunction") {
             if self.tok().kind == Kind::Eof {
                 return Err(self.fail("'endfunction' missing"));
+            }
+            if self.at("output") || self.at("inout") || self.at("ref") {
+                return Err(self.fail("an output argument of a function is not supported: a function has one result"));
             }
             if self.accept("begin") {
                 stmts.extend(self.parse_sv_block(&name)?);
@@ -618,15 +798,16 @@ impl Parser {
             }
             return Ok(ItemKind::Comment(format!("function {name}: checks only")));
         }
+        // the return type as written: a struct has no packed dimensions, but it is still the type of the result
+        let ret_type = ret.clone();
         let ret = if ret.packed.is_empty() { None } else { Some(ret) };
         let globals = no_globals();
         let mut env = Vec::new();
-        match sv_build(&stmts, &name, &mut env, &globals) {
+        match sv_build(&stmts, &name, &mut env, &globals, &DType::default()) {
             Ok(body) => Ok(ItemKind::Fn { name, params, ptypes, ret, body, override_at: None, sv: None }),
             // a bound or an index that is a parameter of the caller is known only at the call: the body is kept
             Err(m) if m.contains("not constant") => {
-                let dtype = ret.clone().unwrap_or(DType { name: "logic".into(), targs: Vec::new(), signed: false, packed: Vec::new() });
-                let sv = SvBody { params: params.clone(), result: name.clone(), ret: dtype, stmts };
+                let sv = SvBody { params: params.clone(), result: name.clone(), ret: ret_type, stmts };
                 Ok(ItemKind::Fn { name, params, ptypes, ret, body: sv_num(0), override_at: None, sv: Some(sv) })
             }
             Err(m) => Err(self.fail(m)),
@@ -689,6 +870,19 @@ impl Parser {
         }
         if self.accept("case") {
             return self.parse_sv_case(result);
+        }
+        // `foreach (arr[k]) body`: the loop over the elements of a packed argument, as `for (k = 0; k < width; k++)`
+        if self.accept("foreach") {
+            self.expect("(")?;
+            let arr = self.ident()?;
+            self.expect("[")?;
+            let var = self.ident()?;
+            self.expect("]")?;
+            self.expect(")")?;
+            let step = Expr::Binary("+".into(), Box::new(Expr::Ident(var.clone(), (0, 0))), Box::new(sv_num(1)), (0, 0));
+            let body = if self.accept("begin") { self.parse_sv_block(result)? } else { self.parse_sv_stmt(result)? };
+            let bound = Expr::Ident(format!("{arr}#width"), (0, 0));
+            return Ok(vec![SvStmt::For { var, lo: sv_num(0), cmp: "<".into(), bound, step, body }]);
         }
         if self.accept("for") {
             self.expect("(")?;
@@ -800,9 +994,17 @@ impl Parser {
             self.expect(";")?;
             return Ok(vec![SvStmt::PartAssign { name: target, msb, lsb, value }]);
         }
-        if self.accept(".") {
-            // a field of a struct local: `cfg.XLEN = e;`
+        // a field of a struct local, nested or not: `cfg.XLEN = e;`, `ret.csr_decode.priv_lvl = e;`
+        while self.accept(".") {
             target = format!("{target}.{}", self.ident()?);
+        }
+        // `x op= e` is `x = x op e`
+        if let Some((_, op)) = super::ASSIGN_OPS.iter().find(|(text, _)| self.at(text)) {
+            self.i += 1;
+            let rhs = self.parse_expr(0)?;
+            self.expect(";")?;
+            let value = Expr::Binary((*op).into(), Box::new(Expr::Ident(target.clone(), (0, 0))), Box::new(rhs), (0, 0));
+            return Ok(vec![SvStmt::Assign(target, value)]);
         }
         if !self.at("=") {
             return Err(self.fail(format!("a function statement is an assignment, an if or a declaration, not '{target}'")));

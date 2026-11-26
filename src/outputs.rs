@@ -35,8 +35,9 @@ pub fn typedef_name(struct_name: &str) -> String {
 }
 
 /// The package of a packed struct: its typedef, one member per field, the first field the most significant.
-pub fn struct_package(struct_name: &str, fields: &[(String, i64, i64)], field_types: &HashMap<String, String>) -> String {
-    let mut out = format!("package {}_pkg;\n  typedef struct packed {{\n", ident(struct_name));
+pub fn struct_package(struct_name: &str, fields: &[(String, i64, i64)], field_types: &HashMap<String, String>, union: bool) -> String {
+    let keyword = if union { "union" } else { "struct" };
+    let mut out = format!("package {}_pkg;\n  typedef {keyword} packed {{\n", ident(struct_name));
     for (name, msb, lsb) in fields {
         // a struct field has the package type of its struct; the other members are vectors of their own width (their
         // position in the struct is not their size)

@@ -35,6 +35,29 @@ pub struct Preprocessor {
     pub origin: Vec<(String, usize)>,
 }
 
+/// The simulation-only regions of a source: from a `translate_off` pragma comment (`// synthesis translate_off`,
+/// `//pragma translate_off`, `// synopsys translate_off`) to the `translate_on` one. Synthesis leaves them out, so the
+/// lines are emptied here, with their count kept for the positions of later messages.
+fn blank_translate_off(text: &str) -> String {
+    let mut off = false;
+    text.split('\n')
+        .map(|line| {
+            if let Some(comment) = line.trim_start().strip_prefix("//") {
+                let words = comment.trim().to_ascii_lowercase();
+                let is_pragma = words.starts_with("pragma") || words.starts_with("synthesis") || words.starts_with("synopsys");
+                if is_pragma && words.contains("translate_off") {
+                    off = true;
+                } else if is_pragma && words.contains("translate_on") {
+                    off = false;
+                    return String::new();
+                }
+            }
+            if off { String::new() } else { line.to_string() }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 fn is_word(c: char) -> bool {
     c.is_ascii_alphanumeric() || c == '_'
 }
@@ -199,7 +222,7 @@ impl Preprocessor {
     }
 
     fn run_lines(&mut self, text: &str, file: &str) -> Result<Vec<String>> {
-        let text = blank_attributes(&strip_comments(text));
+        let text = blank_attributes(&strip_comments(&blank_translate_off(text)));
         let lines: Vec<String> = text.split('\n').map(drop_end_labels).collect();
         let mut out: Vec<String> = Vec::new();
         let mut stack: Vec<Branch> = Vec::new();
@@ -289,13 +312,69 @@ impl Preprocessor {
     }
 
     /// `define NAME [(params)] body`.
+    /// The text of a macro body with its `ifdef` / `ifndef` / `else` / `endif` resolved on the macros defined now.
+    fn resolve_conditionals(&self, body: &str) -> String {
+        // one entry per open conditional: (keep the text now, a branch was taken, the enclosing text is kept)
+        let mut stack: Vec<(bool, bool, bool)> = Vec::new();
+        let kept = |stack: &Vec<(bool, bool, bool)>| stack.last().is_none_or(|top| top.0);
+        let chars: Vec<char> = body.chars().collect();
+        let mut out = String::new();
+        let mut i = 0;
+        while i < chars.len() {
+            if chars[i] == '`' {
+                let mut j = i + 1;
+                while j < chars.len() && is_word(chars[j]) {
+                    j += 1;
+                }
+                let word: String = chars[i + 1..j].iter().collect();
+                match word.as_str() {
+                    "ifdef" | "ifndef" => {
+                        let mut k = j;
+                        while k < chars.len() && chars[k] == ' ' {
+                            k += 1;
+                        }
+                        let mut m = k;
+                        while m < chars.len() && is_word(chars[m]) {
+                            m += 1;
+                        }
+                        let name: String = chars[k..m].iter().collect();
+                        let parent = kept(&stack);
+                        let cond = self.macros.contains_key(&name) == (word == "ifdef");
+                        stack.push((parent && cond, cond, parent));
+                        i = m;
+                        continue;
+                    }
+                    "else" => {
+                        if let Some(top) = stack.last_mut() {
+                            top.0 = top.2 && !top.1;
+                        }
+                        i = j;
+                        continue;
+                    }
+                    "endif" => {
+                        stack.pop();
+                        i = j;
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
+            if kept(&stack) {
+                out.push(chars[i]);
+            }
+            i += 1;
+        }
+        out
+    }
+
     fn define(&mut self, text: &str) {
         let name: String = text.chars().take_while(|&c| is_word(c)).collect();
         let after = &text[name.len()..];
         let (params, body) = match after.strip_prefix('(') {
             Some(rest) => {
                 let (list, body) = rest.split_once(')').unwrap_or((rest, ""));
-                let params = list.split(',').map(|p| p.split('=').next().unwrap_or("").trim().to_string()).collect();
+                // a parameter keeps its default (`name = value`): it is used when the use gives no argument
+                let params = list.split(',').map(|p| p.trim().to_string()).collect();
                 (params, body)
             }
             None => (Vec::new(), after),
@@ -334,8 +413,29 @@ impl Preprocessor {
         let mut i = 0;
         while i < chars.len() {
             if chars[i] != '`' {
-                out.push(chars[i]);
-                i += 1;
+                // a string and a comment are copied as they are: a backtick in them is text, not a macro use
+                let end = if chars[i] == '"' {
+                    let mut k = i + 1;
+                    while k < chars.len() && chars[k] != '"' {
+                        k += if chars[k] == '\\' { 2 } else { 1 };
+                    }
+                    Some((k + 1).min(chars.len()))
+                } else if chars[i] == '/' && chars.get(i + 1) == Some(&'*') {
+                    let close = chars[i + 2..].windows(2).position(|w| w == ['*', '/']).map_or(chars.len(), |p| i + 2 + p + 2);
+                    Some(close)
+                } else {
+                    None
+                };
+                match end {
+                    Some(end) => {
+                        out.extend(&chars[i..end]);
+                        i = end;
+                    }
+                    None => {
+                        out.push(chars[i]);
+                        i += 1;
+                    }
+                }
                 continue;
             }
             let start = i + 1;
@@ -352,11 +452,14 @@ impl Preprocessor {
                 Some(m) => m.clone(),
                 None => return Err(Error::new(format!("unknown macro `{name}"), file, lineno, i + 1)),
             };
-            let mut body = body;
+            // a macro body may hold conditionals (`ifdef ... `endif) on the macros defined at its use
+            let mut body = self.resolve_conditionals(&body);
             if !params.is_empty() {
                 let (args, after) = arguments(&chars, j, file, lineno)?;
-                for (p, a) in params.iter().zip(args.iter().map(String::as_str).chain(std::iter::repeat(""))) {
-                    body = replace_word(&body, p, a.trim());
+                for (k, p) in params.iter().enumerate() {
+                    let (name, default) = p.split_once('=').map_or((p.as_str(), ""), |(n, d)| (n.trim(), d.trim()));
+                    let given = args.get(k).map(|a| a.trim()).filter(|a| !a.is_empty()).unwrap_or(default);
+                    body = replace_word(&body, name, given);
                 }
                 out.push_str(&self.expand(&body.replace("``", ""), file, lineno, depth + 1)?);
                 i = after;

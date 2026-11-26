@@ -370,3 +370,28 @@ endmodule
     );
     assert!(skipped.is_empty(), "{skipped:?}");
 }
+
+#[test]
+fn a_conditional_inside_a_macro_body_follows_the_macros_defined_at_its_use() {
+    let text = "`define F(q) \\n  `ifndef NO_X \\n  always_ff q <= 1; \\n  `endif\n`F(a)\n";
+    let out = pre(text, &[]).unwrap();
+    assert!(out.contains("always_ff a <= 1;"), "{out}");
+    let out = pre(text, &[("NO_X".into(), "1".into())]).unwrap();
+    assert!(!out.contains("always_ff"), "{out}");
+}
+
+#[test]
+fn a_backtick_in_a_string_or_a_comment_is_text_not_a_macro_use() {
+    let text = "`define W 8\nassign s = \"`addr_i\"; /* `never_defined */ assign y = `W;\n";
+    let out = pre(text, &[]).unwrap();
+    assert!(out.contains("\"`addr_i\""), "{out}");
+    assert!(out.contains("assign y = 8;"), "{out}");
+}
+
+#[test]
+fn a_macro_parameter_without_an_argument_takes_its_default() {
+    let text = "`define REG_CLK clk_i\n`define FF(q, d, clk = `REG_CLK) always_ff @(posedge (clk)) q <= d;\n`FF(a, b)\n`FF(a, b, other)\n";
+    let out = pre(text, &[]).unwrap();
+    assert!(out.contains("always_ff @(posedge (clk_i)) a <= b;"), "{out}");
+    assert!(out.contains("always_ff @(posedge (other)) a <= b;"), "{out}");
+}

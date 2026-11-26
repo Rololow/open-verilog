@@ -131,6 +131,12 @@ fn reads(e: &Expr, out: &mut BTreeSet<String>) {
             out.insert(n.clone());
         }
         Expr::Num(_) | Expr::OpRef(_) | Expr::Type(_) => {}
+        Expr::Stream(_, n, a) => {
+            if let Some(n) = n {
+                reads(n, out);
+            }
+            reads(a, out);
+        }
         Expr::Unary(_, a) | Expr::Member(a, _, _) | Expr::Keyed(_, a) => reads(a, out),
         Expr::Binary(_, a, b, _) | Expr::Index(a, b) | Expr::Cast(a, b) => {
             reads(a, out);

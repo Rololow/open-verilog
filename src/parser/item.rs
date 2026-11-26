@@ -60,6 +60,10 @@ impl Parser {
 
     fn parse_item(&mut self) -> Result<Vec<Item>> {
         let pos = (self.tok().line, self.tok().col);
+        // a stray `;` (after a macro use that ends in `end`) is an empty item
+        if self.accept(";") {
+            return Ok(Vec::new());
+        }
         if self.accept("generate") {
             // the block's items keep their own positions
             let items = self.parse_items("endgenerate")?;
@@ -83,6 +87,10 @@ impl Parser {
         // is not part of the design
         let labelled = self.peek(1).text == ":" && matches!(self.peek(2).text.as_str(), "assert" | "assume" | "cover");
         if labelled || matches!(t.text.as_str(), "assert" | "assume" | "cover") {
+            return self.skip_assertion();
+        }
+        // a system task as an item (`$fatal(...)` in a generate branch) is a simulation message: it is not part of the design
+        if t.text.starts_with('$') {
             return self.skip_assertion();
         }
         match t.text.as_str() {
@@ -377,7 +385,7 @@ impl Parser {
                 self.hoisted_enums.push(def);
                 Ok(vec![])
             }
-            "typedef" if self.peek(1).text == "struct" => {
+            "typedef" if matches!(self.peek(1).text.as_str(), "struct" | "union") => {
                 // a module's struct type is global, like its enums: it is hoisted to the file
                 self.i += 1;
                 let mut def = self.parse_struct_def()?;
@@ -413,6 +421,33 @@ impl Parser {
                 let dtype = DType { name: type_name, targs: Vec::new(), signed: false, packed: Vec::new() };
                 Ok(vec![ItemKind::Decl(Decl { dtype, decls, is_const: false, is_async: false })])
             }
+            "enum" if matches!(self.peek(1).text.as_str(), "{" | "logic" | "bit" | "reg" | "int" | "integer" | "byte") => {
+                // `enum logic [2:0] { A, B } a, b;`: an anonymous enum type, named after its first signal and hoisted
+                let line = self.tok().line;
+                self.i += 1;
+                let dtype = if self.at("{") { None } else { Some(self.parse_dtype(false)?) };
+                self.expect("{")?;
+                let members = self.comma_list("}", |p| {
+                    let member = p.ident()?;
+                    let value = if p.accept("=") { Some(p.parse_expr(0)?) } else { None };
+                    Ok((member, value))
+                })?;
+                let mut decls = Vec::new();
+                loop {
+                    let name = self.ident()?;
+                    let dims = self.parse_dims()?;
+                    decls.push(Declarator { name, dims, init: None });
+                    if !self.accept(",") {
+                        break;
+                    }
+                }
+                self.expect(";")?;
+                let type_name = format!("ov_enum_{}_{line}", decls[0].name);
+                let pos = (line, 1);
+                self.hoisted_enums.push(crate::ast::EnumDef { name: type_name.clone(), dtype, members, pos });
+                let dtype = DType { name: type_name, targs: Vec::new(), signed: false, packed: Vec::new() };
+                Ok(vec![ItemKind::Decl(Decl { dtype, decls, is_const: false, is_async: false })])
+            }
             "enum" => {
                 // a module's enum is global: it is hoisted to the file
                 let def = self.parse_enum_def()?;
@@ -420,6 +455,17 @@ impl Parser {
                 Ok(vec![])
             }
             k if UNSUPPORTED.contains(&k) =>Err(self.fail(format!("'{k}' is not supported yet"))),
+            // `localparam type name = struct packed { ... };`: a struct type named by the parameter, hoisted to the file
+            "localparam" | "parameter" if self.peek(1).text == "type" && self.peek(3).text == "=" && self.peek(4).text == "struct" => {
+                self.i += 2;
+                let name = self.ident()?;
+                self.expect("=")?;
+                let mut def = self.parse_struct_def()?;
+                def.name = name;
+                self.accept(";");
+                self.hoisted_structs.push(def);
+                Ok(vec![])
+            }
             k if matches!(k, "const" | "localparam" | "parameter") || BASE_TYPES.contains(&k) => Ok(vec![ItemKind::Decl(self.parse_decl()?)]),
             _ if self.looks_like_instance() => Ok(vec![ItemKind::Instance(self.parse_instance()?)]),
             _ => Ok(vec![ItemKind::Decl(self.parse_decl()?)]),
@@ -468,11 +514,22 @@ impl Parser {
         for kw in ["const", "localparam", "parameter"] {
             is_const |= self.accept(kw);
         }
-        let dtype = self.parse_dtype(is_const)?;
+        let mut dtype = self.parse_dtype(is_const)?;
+        // `idx_t [N] x` with `idx_t` a type the design names: the brackets are an unpacked array of that type, as in
+        // SystemVerilog, so they are the declarator's dimensions (a size each, outermost first)
+        let mut outer: Vec<Expr> = Vec::new();
+        if !is_const && !super::BASE_TYPES.contains(&dtype.name.as_str()) {
+            for (msb, lsb) in std::mem::take(&mut dtype.packed) {
+                let (line, col) = (self.tok().line, self.tok().col);
+                let diff = Expr::Binary("-".into(), Box::new(msb), Box::new(lsb), (line, col));
+                outer.push(Expr::Binary("+".into(), Box::new(Expr::Call(Box::new(Expr::Ident("abs".into(), (line, col))), vec![diff])), Box::new(Expr::Num("1".into())), (line, col)));
+            }
+        }
         let mut decls = Vec::new();
         loop {
             let name = self.ident()?;
-            let dims = self.parse_dims()?;
+            let mut dims = outer.clone();
+            dims.extend(self.parse_dims()?);
             let init = if self.accept("=") { Some(self.parse_expr(0)?) } else { None };
             decls.push(Declarator { name, dims, init });
             if !self.accept(",") {

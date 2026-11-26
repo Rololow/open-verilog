@@ -18,6 +18,14 @@ pub fn map_expr(e: &Expr, f: &mut Resolver) -> Result<Expr, Failure> {
     }
     Ok(match e {
         Expr::Num(_) | Expr::Ident(..) | Expr::OpRef(_) | Expr::Type(_) => e.clone(),
+        Expr::Stream(op, n, a) => Expr::Stream(
+            op.clone(),
+            match n {
+                Some(n) => Some(boxed(map_expr(n, f)?)),
+                None => None,
+            },
+            boxed(map_expr(a, f)?),
+        ),
         Expr::Unary(op, a) => Expr::Unary(op.clone(), boxed(map_expr(a, f)?)),
         Expr::Binary(op, l, r, pos) => Expr::Binary(op.clone(), boxed(map_expr(l, f)?), boxed(map_expr(r, f)?), *pos),
         Expr::Ternary(c, a, b) => Expr::Ternary(boxed(map_expr(c, f)?), boxed(map_expr(a, f)?), boxed(map_expr(b, f)?)),
@@ -71,6 +79,7 @@ fn map_set(set: &[SetItem], f: &mut Resolver) -> Result<Vec<SetItem>, Failure> {
                 Some(h) => Some(map_expr(h, f)?),
                 None => None,
             },
+            inclusive: s.inclusive,
         });
     }
     Ok(out)

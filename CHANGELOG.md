@@ -5,6 +5,49 @@ and the versions follow [Semantic Versioning](https://semver.org/) (`0.x`: any r
 
 ## [Unreleased]
 
+- Enum members of two packages with the same name are kept apart (`name_2`); a bare member that two enums give different values is refused.
+- Sized literals are read as 64-bit patterns (`64'h8000000000000000`); a constant that is not an integer (a packed array) stays a name of its own, refused only where it is used.
+- A struct whose width depends on a parameter is built where that parameter is bound, and a struct parameter passed from the caller is read from its fields.
+- SystemVerilog functions: a bit chosen by an argument (`out[in] = 1'b1`) is set in a whole local (`(v & ~(1 << i)) | (b << i)`).
+- Streaming operators `{<<8{a}}` and `{>>N{a}}` are parsed and kept as written; `x inside {…}` is accepted, and `[lo:hi]` in a set includes `hi`.
+- A label on an assertion statement (`check: assert (…) else …`) is dropped with the assertion.
+- SystemVerilog: an anonymous enum declared in a module (`enum logic [2:0] { A, B } s;`) is hoisted with an implicit
+  type, like an anonymous struct. `for (int unsigned i ...)` loops are accepted. An `output` argument of a function is
+  refused in its body declarations too, with the same reason.
+- `ovc lint` preprocessor: a macro body may hold `ifdef` / `ifndef` / `else` / `endif`, resolved at each use; a
+  backtick inside a string or a comment is text, not a macro use.
+- SystemVerilog: `foreach (arr[i]) body` is a loop over the elements of `arr` (unrolled like a `for` with a constant
+  bound).
+- SystemVerilog: `localparam type T = struct packed { ... };` is a struct type named `T`, hoisted to the file. A
+  package-qualified type parameter default (`parameter type T = pkg::t`) is a type. A system task at item level
+  (`else $fatal(...)` in a generate branch), a stray `;` and an empty statement (`begin ; end`) are not part of
+  the design. A function whose width is a caller's constant is read at the call.
+- `ovc lint` preprocessor: a macro parameter with a default (`__clk = `REG_CLK`) takes it when a use gives no argument.
+- SystemVerilog functions: a local or an argument of 64 bits is accepted (the mask of unassigned bits is unsigned); a
+  `foreach (arg[k])` over a packed argument, and `x op= e` (`+=`, `|=`, ...), are accepted in a function body.
+- A local assigned completely by both branches of an `if` or a `case` is assigned after it (it was reported as
+  never assigned).
+- Constants: an enum member with a sized value (`8'h04`) is a value; a constant may be an enum member (`localparam ct_t
+  D = WT;`); `T'(0)` of a struct type is all its fields at zero, in a package constant and in a struct parameter.
+- `OVC_TRACE_ELAB=1` prints each module the elaborator visits (stderr), for debugging a lint that stops early.
+- SystemVerilog: `typedef union packed { ... } name;` is accepted (top level, package, or module). Its members share
+  its bits, as wide as the widest; its package is emitted as a `union packed`.
+- SystemVerilog functions: a struct result can be built with a nested field assigned (`ret.decode.lvl = e;`): the other
+  fields come from the value the result was given, and a struct local returned by name keeps its assigned fields. A
+  function whose statements name a field of its struct is kept until its call, with its return type.
+- **Behaviour change:** `name [N] x` after a type the design names (`idx_t [2**L-2:0] index_nodes;`) declares an
+  unpacked array of that type, as in SystemVerilog. Its brackets were read as packed dimensions, which gave a false
+  width warning on every index of such an array.
+- `ovc lint` preprocessor: the text between `// synthesis translate_off` (or `pragma` / `synopsys` forms) and the
+  matching `translate_on` is blanked for the lint. The compile path does not preprocess `.sv` input yet.
+- Constants: a sized constant (`32'(8)`) is a value wherever a constant is read: a loop bound, the argument of a
+  built-in function such as `$clog2`, a ternary or a binary operation. A cast to a type parameter (`4'(a)` with
+  `parameter type a`) takes the width of that type.
+- SystemVerilog functions: a partial assignment that starts with an unsized fill (`'0`, `'1`) keeps the other bits at
+  their value; a part of constant width whose start is an argument (`be[o +: 2] = '1;`) is set in a whole local, as a
+  mask shifted by that start.
+- A declaration whose type is a bound type name takes that type's width, for signals, widths and `define_signal`.
+
 ## [0.2.1] - 2026-11-17
 
 ### Added

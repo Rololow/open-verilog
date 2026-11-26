@@ -180,5 +180,6 @@ pub fn number_value(text: &str) -> Option<i64> {
         'b' => 2,
         _ => return None,
     };
-    i64::from_str_radix(&based[1..], radix).ok()
+    // a sized literal is a bit pattern: 64 bits whose top bit is set read as the same bits, negative
+    u64::from_str_radix(&based[1..], radix).ok().map(|v| v as i64)
 }

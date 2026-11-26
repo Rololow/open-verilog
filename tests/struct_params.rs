@@ -45,17 +45,34 @@ fn a_pattern_that_does_not_give_every_field_is_refused() {
 }
 
 #[test]
-fn a_struct_constant_that_is_a_cast_and_not_a_pattern_is_refused_with_its_form() {
+fn a_struct_constant_that_is_a_cast_of_a_nonzero_value_is_refused_with_its_form() {
     let err = error_of(
-        "package Q;\n\
-         \x20 typedef struct packed { int unsigned XLEN; logic [7:0] K; } cfg_t;\n\
-         \x20 localparam cfg_t cfg_empty = cfg_t'(0);\n\
-         endpackage\n\
-         module CD #(parameter Q::cfg_t Cfg = Q::cfg_empty) (input logic [Cfg.XLEN-1:0] a, output logic y);\n\
-         \x20 assign y = a[0];\n\
-         endmodule\n",
+        "package Q;
+           typedef struct packed { int unsigned XLEN; logic [7:0] K; } cfg_t;
+           localparam cfg_t cfg_five = cfg_t'(5);
+         endpackage
+         module CD #(parameter Q::cfg_t Cfg = Q::cfg_five) (input logic [Cfg.XLEN-1:0] a, output logic y);
+           assign y = a[0];
+         endmodule
+",
     );
     assert!(err.contains("has a struct type: its value must be an assignment pattern"), "{err}");
+}
+
+#[test]
+fn a_struct_constant_that_is_a_zero_cast_is_all_its_fields_at_zero() {
+    // `cfg_t'(0)` is the all-zero value of the struct, as CVA6 writes its empty configuration
+    let sv = sv_of(
+        "package Q0;
+           typedef struct packed { int unsigned XLEN; logic [7:0] K; } cfg_t;
+           localparam cfg_t cfg_empty = cfg_t'(0);
+         endpackage
+         module CZ #(parameter Q0::cfg_t Cfg = Q0::cfg_empty) (input logic [7:0] a, output logic [7:0] y);
+           assign y = a;
+         endmodule
+",
+    );
+    assert!(sv.contains("assign y = a;"), "{sv}");
 }
 
 #[test]
@@ -85,4 +102,21 @@ fn a_struct_returning_function_with_field_assignments_gives_a_module_constant_it
 fn a_bit_cast_takes_the_width_of_its_type() {
     let sv = sv_of("module BC2(input logic [3:0] a, output logic y);\n  assign y = bit'(a > 4'd3);\nendmodule\n");
     assert!(sv.contains("1'("), "the cast is to one bit: {sv}");
+}
+
+#[test]
+fn a_packed_union_is_a_union_package_whose_members_share_its_bits() {
+    let sv = sv_of(
+        "package UP;\n\
+         \x20 typedef struct packed { logic [6:0] opcode; logic [24:0] rest; } rtype_t;\n\
+         \x20 typedef union packed { logic [31:0] instr; rtype_t rtype; } instruction_t;\n\
+         endpackage\n\
+         module UU(input logic [31:0] i, output logic [6:0] op);\n\
+         \x20 UP::instruction_t ins;\n\
+         \x20 assign ins.instr = i;\n\
+         \x20 assign op = ins.rtype.opcode;\n\
+         endmodule\n",
+    );
+    assert!(sv.contains("typedef union packed {"), "{sv}");
+    assert!(sv.contains("assign op = ins.rtype.opcode;"), "{sv}");
 }

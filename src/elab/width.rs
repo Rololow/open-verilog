@@ -74,6 +74,11 @@ pub fn packed_struct_of(e: &Expr, env: &Env) -> Option<StructInfo> {
 
 /// The bits of a signal of this type: a packed struct type's width, else the width of its declared dimensions.
 pub fn signal_bits(dt: &DType, env: &Env) -> Option<u32> {
+    // a type parameter (`parameter type idx_t = logic [W-1:0]`) names the type it is bound to, when the declaration has no
+    // dimensions of its own
+    if let Some(bound) = env.ty(&dt.name).filter(|t| dt.packed.is_empty() && t.name != dt.name) {
+        return signal_bits(&super::fold::fold_dtype(bound, env), env);
+    }
     env.typedef_width(&dt.name).or_else(|| dtype_width(dt))
 }
 

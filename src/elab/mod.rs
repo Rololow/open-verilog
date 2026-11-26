@@ -38,8 +38,15 @@ fn build_structs(defs: &[StructDef], env: &Env, file: &str) -> Result<HashMap<St
     let mut env = env.clone();
     let mut table = HashMap::new();
     for def in defs.iter().filter(|d| d.params.is_empty()) {
-        table.insert(def.name.clone(), build_struct(def, &env, file, &def.name)?);
-        env.set_structs(table.clone());
+        // a struct whose width is not known here (a field of a parameter, say) is left out: it is refused where it is used
+        match try_build_struct(def, &env, file, &def.name)? {
+            BuiltStruct::Done(info) => {
+                table.insert(def.name.clone(), info);
+                env.set_structs(table.clone());
+            }
+            // a field of unknown width is left for the use of the struct to refuse
+            BuiltStruct::UnknownWidth(_) => {}
+        }
     }
     Ok(table)
 }
@@ -47,15 +54,32 @@ fn build_structs(defs: &[StructDef], env: &Env, file: &str) -> Result<HashMap<St
 /// One struct, flattened to a bit vector: its fields placed (memory order when exported), and its methods.
 /// `name` is the struct's name as it is known (an instance of a parameterized struct: its key).
 pub(crate) fn build_struct(def: &StructDef, env: &Env, file: &str, name: &str) -> Result<StructInfo> {
-    let mut widths = Vec::new();
-    for (dtype, name) in &def.fields {
-        let folded = fold_dtype(dtype, env);
-        let w = width::signal_bits(&folded, env).filter(|w| *w > 0).ok_or_else(|| {
-            Error::new(format!("the width of field '{name}' of struct '{}' must be known", def.name), file, def.pos.0, def.pos.1)
-        })?;
-        widths.push((name.clone(), w));
+    match try_build_struct(def, env, file, name)? {
+        BuiltStruct::Done(info) => Ok(info),
+        BuiltStruct::UnknownWidth(field) => {
+            Err(Error::new(format!("the width of field '{field}' of struct '{}' must be known", def.name), file, def.pos.0, def.pos.1))
+        }
     }
-    let total: u32 = widths.iter().map(|(_, w)| w).sum();
+}
+
+/// A struct built, or one whose field has no known width yet (a width that depends on a parameter not bound here).
+pub(crate) enum BuiltStruct {
+    Done(StructInfo),
+    UnknownWidth(String),
+}
+
+/// As `build_struct`, but an unknown field width is a result, not an error: the caller decides whether it is one.
+pub(crate) fn try_build_struct(def: &StructDef, env: &Env, file: &str, name: &str) -> Result<BuiltStruct> {
+    let mut widths = Vec::new();
+    for (dtype, field) in &def.fields {
+        let folded = fold_dtype(dtype, env);
+        let Some(w) = width::signal_bits(&folded, env).filter(|w| *w > 0) else {
+            return Ok(BuiltStruct::UnknownWidth(field.clone()));
+        };
+        widths.push((field.clone(), w));
+    }
+    // a union's members share its bits: it is as wide as the widest, each member at the bottom of it
+    let total: u32 = if def.union { widths.iter().map(|(_, w)| *w).max().unwrap_or(0) } else { widths.iter().map(|(_, w)| w).sum() };
     let mut fields = Vec::new();
     if def.export {
         // memory order: the first field at the lowest bits, naturally aligned, as C lays it out
@@ -75,6 +99,10 @@ pub(crate) fn build_struct(def: &StructDef, env: &Env, file: &str, name: &str) -
         }
         if !total.is_multiple_of(32) {
             return Err(Error::new(format!("exported struct '{}' is {total} bits: make it a whole number of 32-bit words", def.name), file, def.pos.0, def.pos.1));
+        }
+    } else if def.union {
+        for (name, w) in widths {
+            fields.push((name, i64::from(w) - 1, 0));
         }
     } else {
         let mut at = i64::from(total);
@@ -104,9 +132,9 @@ pub(crate) fn build_struct(def: &StructDef, env: &Env, file: &str, name: &str) -
     let nested_typed = field_types.values().all(|key| env.struct_info(key).is_some_and(|s| s.typed));
     let typed = !def.export && nested_typed;
     if typed {
-        env.push_package(&def.origin, crate::outputs::struct_package(name, &fields, &field_types));
+        env.push_package(&def.origin, crate::outputs::struct_package(name, &fields, &field_types, def.union));
     }
-    Ok(StructInfo { width: total, fields, methods, typed, field_types })
+    Ok(BuiltStruct::Done(StructInfo { width: total, fields, methods, typed, field_types }))
 }
 
 /// The memory layout of an exported struct: each field's offset in bytes (the fields in order, from the lowest byte).
@@ -134,14 +162,12 @@ fn build_enums(defs: &[EnumDef], file: &str) -> Result<(BTreeMap<String, EnumInf
     let mut order = Vec::new();
     for def in defs {
         let fail = |msg: String| Error::new(msg, file, def.pos.0, def.pos.1);
-        if table.contains_key(&def.name) {
-            return Err(fail(format!("enum '{}' is defined twice", def.name)));
-        }
         let mut members = Vec::new();
         let mut next = 0i64;
         for (member, value) in &def.members {
             let v = match value {
-                Some(e) => int_of(&fold_expr(e, &Env::default()))
+                // a sized literal (`8'h04`) is a value of the member, as in a constant declaration
+                Some(e) => fold::const_of(e, &Env::default())
                     .ok_or_else(|| fail(format!("the value of '{}.{member}' is not a constant", def.name)))?,
                 None => next,
             };
@@ -163,8 +189,24 @@ fn build_enums(defs: &[EnumDef], file: &str) -> Result<(BTreeMap<String, EnumInf
                 }
             }
         };
-        order.push(def.name.clone());
-        table.insert(def.name.clone(), EnumInfo { dtype, members });
+        // the same enum twice (two packages each declare it, as riscv_pkg and dm_pkg do with `priv_lvl_t`) is one enum;
+        // a different one under the same name is refused
+        // a different enum under the same name (another package's): kept under a key of its own, `name_2`, `name_3`, ...
+        // its members are found by their bare names only where they do not clash (see `enum_of_member`)
+        let mut key = def.name.clone();
+        if let Some(earlier) = table.get(&def.name) {
+            let earlier: &EnumInfo = earlier;
+            if earlier.members == members && earlier.dtype == dtype {
+                continue;
+            }
+            let mut k = 2;
+            while table.contains_key(&format!("{}_{k}", def.name)) {
+                k += 1;
+            }
+            key = format!("{}_{k}", def.name);
+        }
+        order.push(key.clone());
+        table.insert(key, EnumInfo { dtype, members });
     }
     Ok((table, order))
 }
@@ -248,6 +290,7 @@ pub(crate) fn expr_any(e: &Expr, pred: &dyn Fn(&Expr) -> bool) -> bool {
     let any = |x: &Expr| expr_any(x, pred);
     match e {
         Expr::Num(_) | Expr::Ident(..) | Expr::OpRef(_) | Expr::Type(_) => false,
+        Expr::Stream(_, n, a) => n.as_deref().is_some_and(any) || any(a),
         Expr::Unary(_, a) | Expr::Member(a, _, _) | Expr::Keyed(_, a) => any(a),
         Expr::Binary(_, a, b, _) | Expr::Index(a, b) | Expr::Cast(a, b) => any(a) || any(b),
         Expr::Ternary(c, a, b) => any(c) || any(a) || any(b),
@@ -459,25 +502,36 @@ pub fn elaborate(source: &File, file: &str, asserts: bool, cover: bool, top: Opt
     for decl in &source.consts {
         for d in &decl.decls {
             let init = d.init.as_ref().ok_or_else(|| Error::new(format!("constant '{}' has no value", d.name), file, 0, 0))?;
+            // `T'(0)` of a struct type is all its fields at zero: the pattern of zeros, in the order of the fields
+            if let Expr::Cast(ty, value) = init {
+                if let (Expr::Ident(name, _), Some(0)) = (&**ty, fold::const_of(value, &globals)) {
+                    if let Some(st) = source.structs.iter().find(|st| &st.name == name && st.params.is_empty()) {
+                        let zeros = Expr::Pattern(st.fields.iter().map(|_| Expr::Num("0".into())).collect());
+                        globals.define_global_expr(&d.name, zeros);
+                        continue;
+                    }
+                }
+            }
             // a constant of a struct type is an assignment pattern: its fields are read from it by a struct parameter
             if let pattern @ Expr::Pattern(_) = fold_expr(init, &globals) {
                 globals.define_global_expr(&d.name, pattern);
                 continue;
             }
             // a constant has an integer value whatever the literal's form (`8'b1010` included)
-            let v = match fold_expr(init, &globals) {
-                Expr::Num(text) => crate::lexer::number_value(&text),
-                other => int_of(&other),
+            match fold::const_of(init, &globals) {
+                Some(v) => globals.bind_int(&d.name, v),
+                None if source.structs.iter().any(|st| st.name == decl.dtype.name) => {
+                    return Err(Error::new(
+                        format!("constant '{}' has a struct type: its value must be an assignment pattern '{{...}}'", d.name),
+                        file,
+                        0,
+                        0,
+                    ));
+                }
+                // not an integer (a packed array, say): it stays a name of its own, refused only where it is used, so one
+                // constant of the design that the design does not use does not stop the whole of it
+                None => globals.define_global_expr(&d.name, fold_expr(init, &globals)),
             }
-            .ok_or_else(|| {
-                let message = if source.structs.iter().any(|st| st.name == decl.dtype.name) {
-                    format!("constant '{}' has a struct type: its value must be an assignment pattern '{{...}}'", d.name)
-                } else {
-                    format!("constant '{}' is not a constant", d.name)
-                };
-                Error::new(message, file, 0, 0)
-            })?;
-            globals.bind_int(&d.name, v);
         }
     }
     let top_fns = source.fns.iter().filter_map(|k| match k {
@@ -503,7 +557,8 @@ pub fn elaborate(source: &File, file: &str, asserts: bool, cover: bool, top: Opt
         let folded = fold_dtype(dtype, &globals);
         globals.bind_type(name, folded);
     }
-    globals.set_struct_defs(source.structs.iter().filter(|d| !d.params.is_empty()).map(|d| (d.name.clone(), d.clone())).collect());
+    // every struct definition, so one whose width depends on a parameter is built where that parameter is bound
+    globals.set_struct_defs(source.structs.iter().map(|d| (d.name.clone(), d.clone())).collect());
     globals.set_structs(build_structs(&source.structs, &globals, file)?);
     // the exported structs: their layout in memory (the first field at the lowest bytes), for the C and Python outputs
     let records = source.structs.iter().filter(|d| d.export).map(|d| record_of(d, &globals)).collect::<Result<Vec<_>>>()?;
@@ -784,6 +839,10 @@ impl<'a> Design<'a> {
 
     /// A module: its body is elaborated, then its vectors of bundles are merged (see `vecmerge`).
     fn elab_module(&mut self, m: &'a Module, overrides: &Overrides, name: &str) -> Result<Module> {
+        // debug trace: `OVC_TRACE_ELAB=1` prints each module elaborated, with its specialised name (stderr)
+        if std::env::var_os("OVC_TRACE_ELAB").is_some() {
+            eprintln!("[elab] {name} ({})", m.origin);
+        }
         let saved = std::mem::take(&mut self.groups);
         let result = self.elab_module_body(m, overrides, name);
         let groups = std::mem::replace(&mut self.groups, saved);
@@ -990,7 +1049,7 @@ impl<'a> Design<'a> {
                         }
                         continue;
                     }
-                    let (dtype, extra) = types::lower(fold_dtype(&d.dtype, &env)).map_err(|e| ctx.at(it.pos).err(e))?;
+                    let (dtype, extra) = types::lower(bound_type(&fold_dtype(&d.dtype, &env), &env)).map_err(|e| ctx.at(it.pos).err(e))?;
                     // `assignn y = a;` is a declaration of a type named `assignn`: a misspelled statement, not a type
                     if let Some(word) = near_statement_word(&dtype.name) {
                         let known = env.typedef_width(&dtype.name).is_some()
@@ -1181,7 +1240,7 @@ impl<'a> Design<'a> {
                 if let ItemKind::Decl(d) = &it.kind {
                     for x in &d.decls {
                         if env.signal(&x.name).is_none() {
-                            env.define_signal(&x.name, d.dtype.clone(), x.dims.clone());
+                            env.define_signal(&x.name, bound_type(&d.dtype, &env), x.dims.clone());
                         }
                     }
                 }
@@ -1245,8 +1304,9 @@ impl<'a> Design<'a> {
                     }
                     let decl = elab_decl(d, env, &ctx.at(item.pos))?;
                     // the signals of a stage or a block are known from here on (widths of the later statements)
+                    let dtype = bound_type(&decl.dtype, env);
                     for x in &decl.decls {
-                        env.define_signal(&x.name, decl.dtype.clone(), x.dims.clone());
+                        env.define_signal(&x.name, dtype.clone(), x.dims.clone());
                     }
                     // a register of a generate block is reset too (the module's own were collected up front)
                     if d.dtype.name == "reg" {
@@ -1408,9 +1468,16 @@ impl<'a> Design<'a> {
                     }
                 }
                 ItemKind::Instance(i) => {
+                    if std::env::var_os("OVC_TRACE_ELAB").is_some() { eprintln!("[elab] item instance {} ({})", i.name, i.module); }
                     // a module parameter stands for the module it is bound to
                     let resolved = Instance { module: env.module_alias(&i.module).map_or_else(|| i.module.clone(), str::to_string), ..i.clone() };
-                    let module = self.instance_module(&resolved, env, &ctx.at(item.pos))?;
+                    let module = match self.instance_module(&resolved, env, &ctx.at(item.pos)) {
+                        Ok(m) => m,
+                        Err(e) => {
+                            if std::env::var_os("OVC_TRACE_ELAB").is_some() { eprintln!("[elab] instance {} failed: {}", i.name, e.message); }
+                            return Err(e);
+                        }
+                    };
                     let suffix: String = loops.iter().map(|v| format!("_{v}")).collect();
                     let folded: Vec<Conn> = i
                         .conns
@@ -1512,6 +1579,7 @@ impl<'a> Design<'a> {
     /// The module an instance refers to, specialised when the target is parameterised.
     fn instance_module(&mut self, i: &Instance, env: &Env, ctx: &Ctx) -> Result<String> {
         let ictx = ctx.at(i.pos);
+        if std::env::var_os("OVC_TRACE_ELAB").is_some() { eprintln!("[elab] instance {} of {} found={}", i.name, i.module, self.by_name.contains_key(i.module.as_str())); }
         // a module that is not in the design is external (a library of the simulator, say): kept as it is
         let Some(target) = self.by_name.get(i.module.as_str()).copied() else {
             return Ok(i.module.clone());
@@ -1743,6 +1811,15 @@ struct Overrides {
     types: HashMap<String, DType>,
 }
 
+/// A declaration's type as it is bound here: a type parameter or a typedef name stands for the type it is bound to, when
+/// the declaration has no dimensions of its own (`idx_t x [N]`, with `idx_t` bound to `logic [W-1:0]`).
+fn bound_type(dt: &DType, env: &Env) -> DType {
+    match env.ty(&dt.name) {
+        Some(bound) if dt.packed.is_empty() && bound.name != dt.name => fold::fold_dtype(bound, env),
+        _ => dt.clone(),
+    }
+}
+
 /// A struct parameter `NAME` of the struct `ty`: each field is bound as `NAME.field`, from the assignment pattern that
 /// gives it (`'{field: value, default: value}`, or the values in declaration order). A value that is another constant
 /// of the struct type is taken from its pattern. Anything else is refused.
@@ -1752,6 +1829,8 @@ fn bind_struct_param(name: &str, ty: &str, value: &Expr, env: &Env, ctx: &Ctx) -
     };
     let pattern = match value {
         Expr::Pattern(items) => items.clone(),
+        // `T'(0)`: all the fields at zero
+        Expr::Cast(_, inner) if fold::const_of(inner, env) == Some(0) => info.fields.iter().map(|_| Expr::Num("0".into())).collect(),
         Expr::Ident(other, _) => match env.global_expr(other) {
             Some(Expr::Pattern(items)) => items,
             _ => return Err(ctx.err(format!("the value of struct parameter '{name}' must be an assignment pattern '{{...}}'"))),
@@ -1911,9 +1990,19 @@ fn instance_overrides(target: &Module, targs: &[(Option<String>, Arg)], env: &En
             },
             // a struct parameter: its assignment pattern is bound field by field in the instance
             (_, Arg::Expr(e)) if param.kind.starts_with("struct ") => {
-                out.exprs.insert(param.name.clone(), fold_expr(e, env));
+                let folded = fold_expr(e, env);
+                let value = match (&folded, env.struct_info(&param.kind["struct ".len()..])) {
+                    // another struct parameter of the caller: its fields are read here, where it is bound
+                    (Expr::Ident(n, _), Some(info)) if env.global_expr(n).is_none() => {
+                        let fields: Option<Vec<Expr>> =
+                            info.fields.iter().map(|(f, _, _)| env.global_expr(&format!("{n}.{f}"))).collect();
+                        fields.map(Expr::Pattern).unwrap_or(folded)
+                    }
+                    _ => folded,
+                };
+                out.exprs.insert(param.name.clone(), value);
             }
-            _ => return Err(ctx.err("type parameters of instances are not supported yet")),
+            _ => return Err(ctx.err(format!("the type parameter '{}' of an instance is not a type this design knows: {:?}", param.name, arg))),
         }
     }
     Ok(out)

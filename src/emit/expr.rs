@@ -33,6 +33,14 @@ fn text(e: &Expr) -> Result<String> {
     Ok(match e {
         Expr::Num(t) => t.clone(),
         Expr::Ident(name, _) => name.clone(),
+        // `{<<8{a}}`: the stream as the source has it
+        Expr::Stream(op, n, a) => {
+            let size = match n {
+                Some(n) => expr(n, -1, false)?,
+                None => String::new(),
+            };
+            format!("{{{op}{size}{{{}}}}}", expr(a, -1, false)?)
+        }
         Expr::Unary(op, arg) => {
             let mut a = expr(arg, UNARY_PREC, false)?;
             // SV: a unary operand must be a primary, so `|-9` and `^-7` need their parentheses

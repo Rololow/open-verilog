@@ -17,7 +17,8 @@ impl Parser {
                 let b = self.parse_expr(0)?;
                 return Ok(Expr::Ternary(Box::new(lhs), Box::new(a), Box::new(b)));
             }
-            if t.kind == Kind::Ident && t.text == "in" && min_prec.max(1) <= REL_PREC {
+            // `x inside {...}` is the SystemVerilog spelling of the set test
+            if t.kind == Kind::Ident && (t.text == "in" || t.text == "inside") && min_prec.max(1) <= REL_PREC {
                 self.i += 1;
                 lhs = Expr::InSet(Box::new(lhs), self.parse_set()?);
                 continue;
@@ -38,9 +39,17 @@ impl Parser {
     }
 
     fn parse_set_item(&mut self) -> Result<SetItem> {
+        // the SystemVerilog range `[lo:hi]`, which includes `hi`
+        if self.accept("[") {
+            let lo = self.parse_expr(2)?;
+            self.expect(":")?;
+            let hi = self.parse_expr(2)?;
+            self.expect("]")?;
+            return Ok(SetItem { lo, hi: Some(hi), inclusive: true });
+        }
         let lo = self.parse_expr(2)?;
         let hi = if self.accept("..") { Some(self.parse_expr(2)?) } else { None };
-        Ok(SetItem { lo, hi })
+        Ok(SetItem { lo, hi, inclusive: false })
     }
 
     /// `{a, lo..hi}` or a single `lo..hi`.
@@ -240,6 +249,22 @@ impl Parser {
         }
         if self.accept("[") {
             return Ok(Expr::List(self.comma_list("]", |p| p.parse_expr(0))?));
+        }
+        // a stream `{<<N{a}}` / `{>>N{a}}`, the slice size optional (`{<<{a}}`)
+        if self.at("{") && matches!(self.peek(1).text.as_str(), "<<" | ">>") {
+            self.i += 1;
+            let op = self.tok().text.clone();
+            self.i += 1;
+            let size = if self.at("{") { None } else { Some(Box::new(self.parse_expr(0)?)) };
+            self.expect("{")?;
+            let mut parts = vec![self.parse_expr(0)?];
+            while self.accept(",") {
+                parts.push(self.parse_expr(0)?);
+            }
+            self.expect("}")?;
+            self.expect("}")?;
+            let value = if parts.len() == 1 { parts.remove(0) } else { Expr::Concat(parts) };
+            return Ok(Expr::Stream(op, size, Box::new(value)));
         }
         if self.accept("{") {
             let first = self.parse_expr(0)?;

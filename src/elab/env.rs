@@ -446,6 +446,14 @@ impl Env {
     }
 
     /// The storage type of an enum member named as `Enum_MEMBER` (the name it has once folded), when it is one.
+    /// The value of an enum member named by its qualified name (`enum_MEMBER`).
+    pub fn enum_member_value(&self, qualified: &str) -> Option<i64> {
+        self.enums.iter().find_map(|(e, info)| {
+            let m = qualified.strip_prefix(&format!("{e}_"))?;
+            info.members.iter().find(|(x, _)| x == m).map(|(_, v)| *v)
+        })
+    }
+
     pub fn enum_member_type(&self, qualified: &str) -> Option<DType> {
         self.enums
             .iter()
@@ -454,8 +462,15 @@ impl Env {
     }
 
     /// The enum that has a member of this name, for the members used bare after `import`.
+    /// The enum a bare member name belongs to. A name that two enums give different values is not one member: it has no enum.
     pub fn enum_of_member(&self, member: &str) -> Option<String> {
-        self.enums.iter().find(|(_, info)| info.members.iter().any(|(m, _)| m == member)).map(|(name, _)| name.clone())
+        let holders: Vec<(&String, i64)> = self
+            .enums
+            .iter()
+            .filter_map(|(name, info)| info.members.iter().find(|(m, _)| m == member).map(|(_, v)| (name, *v)))
+            .collect();
+        let first = holders.first()?;
+        holders.iter().all(|(_, v)| v == &first.1).then(|| first.0.clone())
     }
 
     pub fn set_fns(&mut self, fns: HashMap<String, FnDef>) {
